@@ -1,0 +1,235 @@
+Deployment Flow
+
+Developer ? Git Push
+   ?
+Jenkins Pipeline
+   ?
+Build + Test (Maven)
+   ?
+Docker Image
+   ?
+Push to Registry
+   ?
+Deploy to Kubernetes
+   ?
+Ingress ? Users
+
+==============> Project Structure<============================
+spring-backend/
+¦
++-- Dockerfile
++-- Jenkinsfile
++-- pom.xml
++-- src/
+¦
++-- k8s/
+    +-- deployment.yaml
+    +-- service.yaml
+    +-- ingress.yaml
+    +-- configmap.yaml
+    +-- secret.yaml
+    +-- hpa.yaml
+===============> Dockerfile <==================================
+# -------- BUILD STAGE --------
+FROM maven:3.9.6-eclipse-temurin-17 AS build
+WORKDIR /app
+COPY pom.xml .
+COPY src ./src
+RUN mvn clean package -DskipTests
+
+# -------- RUNTIME STAGE --------
+FROM eclipse-temurin:17-jre
+WORKDIR /app
+COPY --from=build /app/target/*.jar app.jar
+
+EXPOSE 8080
+ENTRYPOINT ["java","-jar","app.jar"]
+
+=============> Kubernetes Deployment (deployment.yaml)<==============
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-backend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: spring-backend
+  template:
+    metadata:
+      labels:
+        app: spring-backend
+    spec:
+      containers:
+        - name: spring-backend
+          image: your-dockerhub-username/spring-backend:latest
+          ports:
+            - containerPort: 8080
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
+
+          envFrom:
+            - configMapRef:
+                name: spring-config
+            - secretRef:
+                name: spring-secrets
+
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 60
+
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 30
+
+Why this important ? 
+*) Why this matters
+
+*) Auto-healing
+
+*) Zero downtime
+
+*) Resource safety
+
+*) Kubernetes health checks
+
+========================> Kubernetes Service (service.yaml)<============
+apiVersion: v1
+kind: Service
+metadata:
+  name: spring-backend-service
+spec:
+  selector:
+    app: spring-backend
+  ports:
+    - port: 80
+      targetPort: 8080
+  type: ClusterIP
+
+why this mapper ? 
+expose this pods for internal use
+
+=======================> Ingress (ingress.yaml)<======================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spring-backend-ingress
+spec:
+  rules:
+    - host: api.yourdomain.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: spring-backend-service
+                port:
+                  number: 80
+
+======================> ConfigMap (configmap.yaml)<====================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spring-config
+data:
+  SPRING_PROFILES_ACTIVE: prod
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/appdb
+
+======================> Secrets (secret.yaml)<=========================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spring-secrets
+type: Opaque
+data:
+  SPRING_DATASOURCE_USERNAME: YWRtaW4=
+  SPRING_DATASOURCE_PASSWORD: cGFzc3dvcmQ=
+
+====================> Autoscaling (hpa.yaml)<==========================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: spring-backend-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: spring-backend
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+==========================> Jenkinsfile <==========================
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_IMAGE = "your-dockerhub-username/spring-backend"
+        KUBE_CONFIG = credentials('kubeconfig')
+        DOCKER_CREDENTIALS = credentials('dockerhub-creds')
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build & Test') {
+            steps {
+                sh 'mvn clean test'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh 'docker build -t $DOCKER_IMAGE:$BUILD_NUMBER .'
+            }
+        }
+
+        stage('Push Docker Image') {
+            steps {
+                sh '''
+                echo $DOCKER_CREDENTIALS_PSW | docker login -u $DOCKER_CREDENTIALS_USR --password-stdin
+                docker push $DOCKER_IMAGE:$BUILD_NUMBER
+                '''
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                    kubectl set image deployment/spring-backend spring-backend=$DOCKER_IMAGE:$BUILD_NUMBER
+                    '''
+                }
+            }
+        }
+    }
+}
+
+How Jenkins Talks to Kubernetes ?
+
+*) Jenkins uses kubeconfig
+
+*) No SSH
